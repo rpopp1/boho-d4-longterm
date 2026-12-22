@@ -38,10 +38,13 @@ def load(month):
     df["BLVol"] = df.BL.rolling(20, min_periods=10).std().shift(1)
     # first trading day of a new calendar month (for the weight-refresh re-entry test)
     df["MonthStart"] = df.Date.dt.month != df.Date.dt.month.shift(1)
-    # size (fraction of a full position) that earned the day's PnL: yesterday's |Total Position|,
-    # or today's on an entry-from-flat day (its PnL runs open -> settle on the new position)
+    # size (fraction of a full position) that earned the day's PnL. Row t's PnL formulas use the
+    # positions on rows t-1 (open -> settle, and every steady day) and t-2 (overnight on a change day),
+    # because a signal trades at the next day's open. So: |V| one row back, or two rows back on an
+    # exit day (one row back flat, the day's PnL is the old position's overnight move).
     v = df.V.fillna(0).abs()
-    df["Size"] = v.shift(1).fillna(0).where(v.shift(1).fillna(0) > 0, v)
+    v1, v2 = v.shift(1).fillna(0), v.shift(2).fillna(0)
+    df["Size"] = v1.where(v1 > 0, v2)
     return df
 
 
