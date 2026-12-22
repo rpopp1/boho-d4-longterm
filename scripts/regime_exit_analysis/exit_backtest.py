@@ -13,7 +13,7 @@ MONTHS = ["January", "March", "May", "July", "August", "September", "October", "
 STOP_BASE = {"January": -70000, "March": -100000, "May": -100000, "July": -70000, "August": -80000,
              "September": -50000, "October": -80000, "December": -65000}  # Config row 27
 EXCLUDE = {}  # roll days are priced correctly by the roll fix; nothing to drop
-COLS = {"Date": "A", "BL": "BL", "BN": "BN", "BT": "BT", "EWMA": "CY", "Regime": "DC", "ZScore": "L"}
+COLS = {"Date": "A", "BL": "BL", "BN": "BN", "BT": "BT", "EWMA": "CY", "Regime": "DC", "ZScore": "L", "V": "V"}
 
 wb = openpyxl.load_workbook(SRC, read_only=True, data_only=True)
 
@@ -24,7 +24,7 @@ def load(month):
     recs = [{k: r[i] for k, i in idx.items()}
             for r in ws.iter_rows(min_row=2, max_col=max(idx.values()) + 1, values_only=True) if r[0] is not None]
     df = pd.DataFrame(recs)
-    for c in ("BL", "BN", "BT", "EWMA", "ZScore"):
+    for c in ("BL", "BN", "BT", "EWMA", "ZScore", "V"):
         df[c] = pd.to_numeric(df[c], errors="coerce")
     df["Date"] = pd.to_datetime(df.Date)
     df = df[~df.Date.dt.strftime("%Y-%m-%d").isin(EXCLUDE.get(month, []))]
@@ -38,11 +38,27 @@ def load(month):
     df["BLVol"] = df.BL.rolling(20, min_periods=10).std().shift(1)
     # first trading day of a new calendar month (for the weight-refresh re-entry test)
     df["MonthStart"] = df.Date.dt.month != df.Date.dt.month.shift(1)
+    # size (fraction of a full position) that earned the day's PnL: yesterday's |Total Position|,
+    # or today's on an entry-from-flat day (its PnL runs open -> settle on the new position)
+    v = df.V.fillna(0).abs()
+    df["Size"] = v.shift(1).fillna(0).where(v.shift(1).fillna(0) > 0, v)
     return df
 
 
+def _scaled(scale, bo, bo_u, level, sz, maxsize):
+    """(trade measure, threshold) for a $ level under a scaling mode."""
+    if scale == "current":
+        return bo, level * sz
+    if scale == "max":
+        return bo, level * maxsize
+    if scale == "unit":
+        return bo_u, level
+    return bo, level
+
+
 def simulate(df, stop=None, vol_stop=None, profit=None, ext_days=None, ext_age=None, giveback=None,
-             profit_swing=None, reentry=None, reentry_month=False, max_days=None, first_day_stop=None):
+             profit_swing=None, reentry=None, reentry_month=False, max_days=None, first_day_stop=None,
+             scale=None, scale_stop=False):
     """Return daily effective PnL and a per-trade log.
     stop: fixed $ stop (negative). vol_stop: (base, lo, hi, mode) with mode 'entry' or 'daily'.
     profit: take-profit $ level. ext_days: exit once N Extreme-regime days have been held in the trade.
@@ -70,11 +86,20 @@ def simulate(df, stop=None, vol_stop=None, profit=None, ext_days=None, ext_age=N
     first_day_stop: None (workbook rule: nothing can exit on a New Trade Start day, so a trade
     whose first close is already past the stop never gets its crossing day), 'all' (the stop may
     fire on day 1 too) or 'fresh' (only on day 1 of a trade entered from flat, not on a flip day,
-    whose PnL includes the old position's overnight move)."""
+    whose PnL includes the old position's overnight move).
+    scale: None (profit-take is a flat $ level, the workbook rule) or one of
+      'current' - level x the position size held that day (0.25 / 0.75 / 1.0),
+      'max'     - level x the largest size held so far in the trade,
+      'unit'    - compare level with the trade's PnL per full-size unit (sum of daily PnL / size),
+                  i.e. the spread move captured, whatever the size.
+    scale_stop: apply the same scaling to the fixed $ stop (it still fires only on the first close
+    past the threshold, like the workbook's BP)."""
     gb_frac, gb_floor = giveback if isinstance(giveback, tuple) else (giveback, 0.0)
     ps_level, ps_thr, ps_mode, ps_dir = profit_swing if profit_swing is not None else (None, None, None, "abs")
     BL, BN, ew, ref, reg = df.BL.values, df.BN.values, df.EWMA.values, df.EWMARef.values, df.Regime.values
     blvol, z, mstart = df.BLVol.values, df.ZScore.values, df.MonthStart.values
+    size = df.Size.values if "Size" in df else np.ones(len(df))
+    bo_u, stop_above = 0.0, True
     n = len(df)
     eff = np.zeros(n)
     trades, active, latched, prev_bo, bo, latch_day = [], False, False, 0.0, 0.0, 0
@@ -82,12 +107,14 @@ def simulate(df, stop=None, vol_stop=None, profit=None, ext_days=None, ext_age=N
     for t in range(n):
         if BN[t] == 1:
             active, latched, bo, prev_bo, latch_day = True, False, 0.0, 0.0, 0
+            bo_u, stop_above = 0.0, True
             ratio = ew[t] / ref[t] if ref[t] == ref[t] and ref[t] > 0 else 1.0
             cur = {"start": df.Date[t], "pnl": 0.0, "reason": "signal", "age": 0, "ext": 0, "ratio": ratio,
                    "entry_regime": reg[t], "peak": 0.0}
             trades.append(cur)
         elif reentry is not None and active and latched and BL[t] != 0 and latch_day >= reentry:
             latched, bo, prev_bo = False, 0.0, 0.0
+            bo_u, stop_above = 0.0, True
             ratio = ew[t] / ref[t] if ref[t] == ref[t] and ref[t] > 0 else 1.0
             cur = {"start": df.Date[t], "pnl": 0.0, "reason": "signal", "age": 0, "ext": 0, "ratio": ratio,
                    "entry_regime": reg[t], "peak": 0.0, "reentry": True}
@@ -97,6 +124,7 @@ def simulate(df, stop=None, vol_stop=None, profit=None, ext_days=None, ext_age=N
               and np.sign(z[t]) == np.sign(cur["exit_z"]) and abs(z[t]) >= abs(cur["exit_z"])
               and (reentry_month != "profit_only" or cur.get("reason") == "profit")):
             latched, bo, prev_bo = False, 0.0, 0.0
+            bo_u, stop_above = 0.0, True
             ratio = ew[t] / ref[t] if ref[t] == ref[t] and ref[t] > 0 else 1.0
             cur = {"start": df.Date[t], "pnl": 0.0, "reason": "signal", "age": 0, "ext": 0, "ratio": ratio,
                    "entry_regime": reg[t], "peak": 0.0, "reentry": True, "reentry_z": z[t]}
@@ -106,26 +134,38 @@ def simulate(df, stop=None, vol_stop=None, profit=None, ext_days=None, ext_age=N
         if not active:
             continue
         bo = bo + BL[t]
+        sz = size[t] if size[t] > 0 else 1.0
+        bo_u = bo_u + BL[t] / sz
         cur["age"] += 1
         cur["ext"] += reg[t] == "Extreme"
         cur["peak"] = max(cur["peak"], bo)
         if latched:
             latch_day += 1
             continue
+        cur["maxsize"] = max(cur.get("maxsize", 0.0), sz)  # largest size held while the trade is live
         eff[t] = BL[t]
         cur["pnl"] += BL[t]
         cur["end"] = df.Date[t]
         hit = None
-        if stop is not None and bo <= stop and prev_bo > stop:  # workbook BP: first close at/below the stop
-            hit = "stop"
+        if stop is not None and not (scale and scale_stop):
+            if bo <= stop and prev_bo > stop:  # workbook BP: first close at/below the stop
+                hit = "stop"
+        elif stop is not None:
+            m_, thr = _scaled(scale, bo, bo_u, stop, sz, cur["maxsize"])
+            below = m_ <= thr
+            if below and stop_above:
+                hit = "stop"
+            stop_above = not below
         if vol_stop is not None:
             base, lo, hi, mode = vol_stop
             r = cur["ratio"] if mode == "entry" else (ew[t] / ref[t] if ref[t] == ref[t] and ref[t] > 0 else 1.0)
             lvl = base * min(max(r, lo), hi)
             if bo <= lvl:
                 hit = hit or "vol stop"
-        if profit is not None and bo >= profit:
-            hit = hit or "profit"
+        if profit is not None:
+            m_, thr = _scaled(scale, bo, bo_u, profit, sz, cur["maxsize"])
+            if m_ >= thr:
+                hit = hit or "profit"
         if ext_days is not None and reg[t] == "Extreme" and cur["ext"] >= ext_days:
             hit = hit or "time"
         if ext_age is not None and reg[t] == "Extreme" and cur["age"] >= ext_age:
